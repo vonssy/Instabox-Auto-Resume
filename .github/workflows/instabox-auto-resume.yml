@@ -1,0 +1,190 @@
+# Auto-resume VPS Instabox yang ter-pause otomatis (idle / max-run).
+#
+# Cara pakai:
+# 1. Simpan file ini di repo GitHub sebagai:
+#      .github/workflows/instabox-auto-resume.yml
+# 2. Buat API key di dashboard Instabox (menu "API keys"), pilih Restricted
+#    dengan scope machines:read dan machines:write.
+# 3. Di repo GitHub: Settings > Secrets and variables > Actions >
+#    New repository secret, nama: INSTABOX_API_KEY, isi: API key tadi.
+#    JANGAN tulis API key langsung di file ini.
+# 4. (Opsional) Ganti INSTABOX_MACHINE di bawah bila nama/id machine beda.
+#
+# Catatan GitHub Actions:
+# - Cron minimum tiap 5 menit dan jadwalnya bisa terlambat beberapa menit
+#   saat beban GitHub tinggi. Cron hanya jalan di branch default.
+# - Di repo publik, workflow terjadwal otomatis nonaktif bila repo tidak ada
+#   aktivitas 60 hari. Di repo privat, menit Actions terpakai tiap run.
+# - Workflow ini hanya me-resume machine yang pause OTOMATIS
+#   (autoSuspendedAt terisi). Pause manual / stopped tidak disentuh.
+# - Bila sedang cooldown (batas runtime plan gratis), run ini dilewati dan
+#   run berikutnya mencoba lagi.
+
+name: Instabox Auto Resume
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: instabox-auto-resume
+  cancel-in-progress: false
+
+jobs:
+  resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+      INSTABOX_MACHINE: root
+    steps:
+      - name: Cek dan resume bila ter-pause otomatis
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          BASE = "https://api.instabox.sh"
+          API_KEY = os.environ.get("INSTABOX_API_KEY", "").strip()
+          TARGET = os.environ.get("INSTABOX_MACHINE", "root").strip()
+
+          if not API_KEY:
+              print("::error::Secret INSTABOX_API_KEY belum diisi di Settings > Secrets and variables > Actions.")
+              sys.exit(1)
+
+
+          def call(method, path, body=None, idempotency=False, timeout=60):
+              data = json.dumps(body).encode() if body is not None else None
+              request = urllib.request.Request(BASE + path, data=data, method=method)
+              request.add_header("Authorization", "Bearer " + API_KEY)
+              request.add_header("Accept", "application/json")
+              if data is not None:
+                  request.add_header("Content-Type", "application/json")
+              if idempotency:
+                  request.add_header("Idempotency-Key", str(uuid.uuid4()))
+              try:
+                  with urllib.request.urlopen(request, timeout=timeout) as response:
+                      return response.status, json.loads(response.read().decode() or "{}")
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", "replace")
+                  try:
+                      return exc.code, json.loads(raw)
+                  except ValueError:
+                      return exc.code, {"raw": raw[:2000]}
+
+
+          def list_machines():
+              machines, cursor = [], None
+              for _ in range(20):
+                  path = "/v1/machines?limit=100"
+                  if cursor:
+                      path += "&cursor=" + urllib.parse.quote(str(cursor))
+                  status, payload = call("GET", path)
+                  if status >= 300:
+                      print(f"::error::Gagal membaca daftar machine (HTTP {status}): {payload}")
+                      sys.exit(1)
+                  if isinstance(payload, list):
+                      page, cursor = payload, None
+                  else:
+                      page = next(
+                          (payload[k] for k in ("machines", "data", "items", "results")
+                           if isinstance(payload.get(k), list)),
+                          [],
+                      )
+                      cursor = payload.get("nextCursor") or payload.get("next_cursor")
+                  machines.extend(page)
+                  if not cursor or not page:
+                      break
+              return machines
+
+
+          def machine_id(m):
+              return m.get("id") or m.get("machineId") or m.get("sandboxId")
+
+
+          def machine_state(m):
+              return str(m.get("state") or m.get("status") or "unknown").lower()
+
+
+          machines = list_machines()
+          machine = next(
+              (m for m in machines if str(machine_id(m)) == TARGET or m.get("name") == TARGET),
+              None,
+          )
+          if machine is None:
+              names = ", ".join(str(m.get("name")) for m in machines) or "(tidak ada)"
+              print(f"::error::Machine '{TARGET}' tidak ditemukan. Machine yang ada: {names}")
+              sys.exit(1)
+
+          mid = machine_id(machine)
+          state = machine_state(machine)
+          print(f"Machine {machine.get('name')} ({mid}) state={state} "
+                f"autoSuspendedAt={machine.get('autoSuspendedAt')} "
+                f"cooldownUntil={machine.get('cooldownUntil')}")
+
+          if state == "running":
+              print("Sudah running, tidak ada yang dilakukan.")
+              sys.exit(0)
+
+          if state not in ("suspended", "paused"):
+              print(f"State '{state}' bukan paused, dilewati.")
+              sys.exit(0)
+
+          if not machine.get("autoSuspendedAt"):
+              print("Paused manual (bukan otomatis), tidak di-resume.")
+              sys.exit(0)
+
+          cooldown_raw = machine.get("cooldownUntil")
+          if cooldown_raw:
+              try:
+                  cooldown = datetime.datetime.fromisoformat(
+                      str(cooldown_raw).replace("Z", "+00:00"))
+                  if cooldown > datetime.datetime.now(datetime.timezone.utc):
+                      print(f"Masih cooldown sampai {cooldown_raw}, run berikutnya mencoba lagi.")
+                      sys.exit(0)
+              except ValueError:
+                  pass
+
+          status, payload = call(
+              "POST",
+              "/v1/machines/" + urllib.parse.quote(str(mid)) + "/resume",
+              body={},
+              idempotency=True,
+          )
+          if status >= 300:
+              print(f"::error::Resume gagal (HTTP {status}): {payload}")
+              sys.exit(1)
+
+          op = payload.get("operation") if isinstance(payload.get("operation"), dict) else payload
+          op_id = op.get("id") or op.get("operationId") if isinstance(op, dict) else None
+          if op_id:
+              deadline = time.time() + 180
+              while time.time() < deadline:
+                  ostatus, opayload = call(
+                      "GET", "/v1/operations/" + urllib.parse.quote(str(op_id)))
+                  if ostatus < 300 and isinstance(opayload, dict):
+                      o = opayload.get("operation") if isinstance(opayload.get("operation"), dict) else opayload
+                      ostate = str(o.get("status") or o.get("state") or "").lower()
+                      if ostate in ("succeeded", "success", "completed", "done"):
+                          break
+                      if ostate in ("failed", "error", "cancelled", "canceled"):
+                          print(f"::error::Operation resume gagal: {opayload}")
+                          sys.exit(1)
+                  time.sleep(3)
+
+          gstatus, gpayload = call("GET", "/v1/machines/" + urllib.parse.quote(str(mid)))
+          after = gpayload.get("machine", gpayload) if isinstance(gpayload, dict) else {}
+          after_state = machine_state(after) if isinstance(after, dict) else "unknown"
+          print(f"Resume diminta. Status akhir terverifikasi: {after_state}")
+          sys.exit(0 if after_state == "running" else 1)
+          PY
