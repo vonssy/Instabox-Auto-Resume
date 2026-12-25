@@ -1,4 +1,5 @@
-# Auto-resume VPS Instabox yang ter-pause otomatis (idle / max-run).
+# Auto-resume VPS Instabox yang ter-pause, baik otomatis (idle / max-run)
+# maupun manual dari dashboard.
 #
 # Cara pakai:
 # 1. Simpan file ini di repo GitHub sebagai:
@@ -15,8 +16,10 @@
 #   saat beban GitHub tinggi. Cron hanya jalan di branch default.
 # - Di repo publik, workflow terjadwal otomatis nonaktif bila repo tidak ada
 #   aktivitas 60 hari. Di repo privat, menit Actions terpakai tiap run.
-# - Workflow ini hanya me-resume machine yang pause OTOMATIS
-#   (autoSuspendedAt terisi). Pause manual / stopped tidak disentuh.
+# - Workflow ini me-resume machine yang paused dalam keadaan apa pun,
+#   termasuk pause manual. Jadi menekan Pause di dashboard hanya bertahan
+#   sampai run berikutnya (maksimal sekitar 5 menit). State stopped tetap
+#   tidak disentuh.
 # - Bila sedang cooldown (batas runtime plan gratis), run ini dilewati dan
 #   run berikutnya mencoba lagi.
 
@@ -41,7 +44,7 @@ jobs:
       INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
       INSTABOX_MACHINE: root
     steps:
-      - name: Cek dan resume bila ter-pause otomatis
+      - name: Cek dan resume bila ter-pause
         run: |
           python3 - <<'PY'
           import datetime
@@ -140,9 +143,9 @@ jobs:
               print(f"State '{state}' bukan paused, dilewati.")
               sys.exit(0)
 
-          if not machine.get("autoSuspendedAt"):
-              print("Paused manual (bukan otomatis), tidak di-resume.")
-              sys.exit(0)
+          # Pause otomatis maupun manual sama-sama di-resume.
+          pause_kind = "otomatis" if machine.get("autoSuspendedAt") else "manual"
+          print(f"Machine paused ({pause_kind}), akan di-resume.")
 
           cooldown_raw = machine.get("cooldownUntil")
           if cooldown_raw:
